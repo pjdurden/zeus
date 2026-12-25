@@ -105,9 +105,50 @@ describe('Android LdkNodeModule build generation (source scan)', () => {
     });
 
     it('reads restore settings before waiting on VSS', () => {
+        expect(buildNode).toContain(
+            'val storageDirPath = this.storedStorageDirPath'
+        );
         const afterWait = buildNode.slice(buildNode.indexOf('latch.await('));
         expect(afterWait).not.toContain('storedVssFailOnError');
         expect(afterWait).not.toContain('storedStorageDirPath');
+    });
+});
+
+// The iOS counterpart of this is compiled and run at the end of this file
+describe('Android LdkNodeModule storage dir workers (source scan)', () => {
+    const buildNode = between(
+        read('android/app/src/main/java/app/zeusln/zeus/LdkNodeModule.kt'),
+        'fun buildNode(',
+        'private fun applyBuilderSettings('
+    );
+
+    it('registers the dual-store thread before it starts and releases the dir after its cleanup', () => {
+        const begin = buildNode.indexOf(
+            'storageDirWorkers.begin(storageDirPath)'
+        );
+        expect(begin).toBeGreaterThanOrEqual(0);
+        expect(begin).toBeLessThan(buildNode.indexOf('dualThread.start()'));
+        const thread = between(
+            buildNode,
+            'val dualThread = Thread {',
+            'storageDirWorkers.begin('
+        );
+        expect(thread.replace(/\s+/g, ' ')).toContain(
+            '} finally { storageDirWorkers.end(storageDirPath) }'
+        );
+        expect(thread.indexOf('deleteRecursively()')).toBeLessThan(
+            thread.indexOf('storageDirWorkers.end(')
+        );
+    });
+
+    it('checks the generation after waiting for an earlier build of the dir', () => {
+        const wait = buildNode.indexOf(
+            'storageDirWorkers.await(storageDirPath, 10_000)'
+        );
+        const check = buildNode.indexOf('if (!isCurrentBuild(generation))');
+        expect(wait).toBeGreaterThanOrEqual(0);
+        expect(check).toBeGreaterThan(wait);
+        expect(check).toBeLessThan(buildNode.indexOf('Config('));
     });
 });
 
@@ -312,12 +353,12 @@ ${module}
 }
 
 extension LdkNodeModule {
-    func configureForTest(vss: Bool) {
+    func configureForTest(vss: Bool, dir: String = NSTemporaryDirectory(), vssTimeout: TimeInterval = 30) {
         builder = Builder()
-        storedStorageDirPath = NSTemporaryDirectory()
+        storedStorageDirPath = dir
         storedVssUrl = vss ? "https://vss.invalid" : nil
         storedVssStoreId = vss ? "store" : nil
-        storedVssBuildTimeout = 30
+        storedVssBuildTimeout = vssTimeout
     }
     var currentNode: Node? { getNode() }
 }
@@ -347,13 +388,108 @@ func node(_ index: Int) -> Node? {
     index < builtNodes.count ? builtNodes[index] as? Node : nil
 }
 
+final class DeletionCall {
+    let settled = DispatchSemaphore(value: 0)
+    var free: Bool?
+    init(_ module: LdkNodeModule, _ dir: String, timeoutMs: Int) {
+        module.prepareStorageDirDeletion(dir, timeoutMs: NSNumber(value: timeoutMs), resolver: { free in
+            self.free = free as? Bool
+            self.settled.signal()
+        }, rejecter: { _, _, _ in self.settled.signal() })
+    }
+}
+
+func makeStorageDir() -> String {
+    let dir = NSTemporaryDirectory() + "ldk-harness-" + UUID().uuidString
+    try! FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    return dir
+}
+
+// A dual-store build of dir times out and stays blocked in its FFI call
+// while buildNode() resolves with the local fallback, which is then stopped
+func orphanBuild(_ module: LdkNodeModule, _ dir: String) {
+    module.configureForTest(vss: true, dir: dir, vssTimeout: 0.1)
+    let build = BuildCall(module)
+    waitOrFail(vssEntered, "build to reach VSS")
+    waitOrFail(build.settled, "build")
+    stopNode(module)
+}
+
+func stopNode(_ module: LdkNodeModule) {
+    let stopped = DispatchSemaphore(value: 0)
+    module.stop({ _ in stopped.signal() }, rejecter: { _, _, _ in stopped.signal() })
+    waitOrFail(stopped, "stop")
+}
+
+func storageDirScenario(_ mode: String) -> [String: Any] {
+    let module = LdkNodeModule()
+    let dir = makeStorageDir()
+    defer { try? FileManager.default.removeItem(atPath: dir) }
+    let exists = { FileManager.default.fileExists(atPath: dir) }
+    orphanBuild(module, dir)
+
+    if mode == "delete-waits" {
+        // Two waiters, to check that both are woken
+        let first = DeletionCall(module, dir, timeoutMs: 5000)
+        let second = DeletionCall(LdkNodeModule(), dir, timeoutMs: 5000)
+        let early = first.settled.wait(timeout: .now() + 0.3) == .success
+        vssRelease.signal()
+        if !early { waitOrFail(first.settled, "first deletion") }
+        waitOrFail(second.settled, "second deletion")
+        return [
+            "settledDuringBuild": early,
+            "free": [first.free, second.free],
+            "deletedByNative": !exists()
+        ]
+    }
+    if mode == "delete-deferred" {
+        let deletion = DeletionCall(module, dir, timeoutMs: 100)
+        waitOrFail(deletion.settled, "deletion")
+        let existsDuringBuild = exists()
+        vssRelease.signal()
+        let after = DeletionCall(module, dir, timeoutMs: 5000)
+        waitOrFail(after.settled, "native build")
+        return [
+            "free": deletion.free as Any,
+            "existsDuringBuild": existsDuringBuild,
+            "freeAfterBuild": after.free as Any,
+            "existsAfterBuild": exists()
+        ]
+    }
+    // rebuild
+    let nodesBefore = builtNodes.count
+    module.configureForTest(vss: false, dir: dir + "-other")
+    let other = BuildCall(module)
+    waitOrFail(other.settled, "build of another dir")
+    module.configureForTest(vss: true, dir: dir)
+    let same = BuildCall(module)
+    let sameWaits = same.settled.wait(timeout: .now() + 0.3) == .timedOut
+    stopNode(module)
+    vssRelease.signal()
+    waitOrFail(same.settled, "superseded build")
+    return [
+        "sameDirWaits": sameWaits,
+        "otherDir": other.outcome,
+        "sameDir": same.outcome,
+        // the orphan's node and the other dir's node
+        "nodesBuilt": builtNodes.count - nodesBefore
+    ]
+}
+
 // argv[1]:
 //   (none)      dual-store build, nothing interferes
 //   stop        stop() while the dual-store build waits on VSS
 //   overlap     an older build finishes while a newer buildNode() is
 //               taking the old node, right after it releases nodeLock
 //   local-stop  stop() while a local-only build is running
+// With a dual-store build that outlived its timeout still in the FFI call:
+//   delete-waits     deletions wait for that build
+//   delete-deferred  a deletion gives up waiting for that build
+//   rebuild          another dir, then the same one, is built
 func scenario(_ mode: String) -> [String: Any] {
+    if ["delete-waits", "delete-deferred", "rebuild"].contains(mode) {
+        return storageDirScenario(mode)
+    }
     let module = LdkNodeModule()
     if mode == "local-stop" {
         module.configureForTest(vss: false)
@@ -484,6 +620,32 @@ dispatchMain()
                 outcome: 'resolved',
                 published: false,
                 builtNodeStopped: true
+            });
+        });
+
+        it('makes every deletion wait for a timed-out build still using the dir', () => {
+            expect(run('delete-waits')).toEqual({
+                settledDuringBuild: false,
+                free: [true, true],
+                deletedByNative: false
+            });
+        });
+
+        it('deletes the dir after the build when a deletion stopped waiting for it', () => {
+            expect(run('delete-deferred')).toEqual({
+                free: false,
+                existsDuringBuild: true,
+                freeAfterBuild: true,
+                existsAfterBuild: false
+            });
+        });
+
+        it('makes only a build of the same dir wait, and drops it when superseded', () => {
+            expect(run('rebuild')).toEqual({
+                sameDirWaits: true,
+                otherDir: 'resolved',
+                sameDir: 'rejected:build_cancelled',
+                nodesBuilt: 2
             });
         });
     }

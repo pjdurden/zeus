@@ -159,6 +159,18 @@ const buildNode = async (
     return await LdkNodeModule.buildNode(mnemonic, passphrase ?? null);
 };
 
+/**
+ * Call before deleting a wallet's storage dir. Resolves to true once no
+ * native dual-store build is using `path`. If one still is after `timeoutMs`,
+ * resolves to false, and that build deletes `path` when it finishes.
+ */
+const prepareStorageDirDeletion = async (
+    path: string,
+    timeoutMs: number
+): Promise<boolean> => {
+    return await LdkNodeModule.prepareStorageDirDeletion(path, timeoutMs);
+};
+
 // ============================================================================
 // Node Lifecycle Functions
 // ============================================================================
@@ -1143,6 +1155,10 @@ export interface ILdkNodeInjections {
             mnemonic: string,
             passphrase?: string | null
         ) => Promise<{ vssError?: string } | null>;
+        prepareStorageDirDeletion: (
+            path: string,
+            timeoutMs: number
+        ) => Promise<boolean>;
         start: () => Promise<void>;
         stop: () => Promise<void>;
         syncWallets: () => Promise<void>;
@@ -1413,6 +1429,7 @@ const LdkNodeInjection: ILdkNodeInjections = {
     },
     node: {
         buildNode,
+        prepareStorageDirDeletion,
         start,
         stop,
         syncWallets,

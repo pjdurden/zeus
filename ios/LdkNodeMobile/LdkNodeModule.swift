@@ -6,10 +6,9 @@ import LDKNodeFFI
 class LdkNodeModule: RCTEventEmitter {
 
     private var node: Node?
-    // Signaled when a dual-store build that outlived its timeout finishes
-    // (including its own cleanup). A new build must not touch the same
-    // storage dir until then.
-    private var pendingBuildDoneSemaphore: DispatchSemaphore?
+    // Dual-store builds by storage dir. Shared by all instances: a build
+    // blocked in the FFI call outlives a React Native reload.
+    private static let storageDirWorkers = StorageDirWorkers()
     private let nodeLock = NSLock()
     // Advanced under nodeLock by stop() and by every buildNode(). A build
     // publishes its node only while the generation is still the one it
@@ -98,6 +97,67 @@ class LdkNodeModule: RCTEventEmitter {
         nodeLock.lock()
         defer { nodeLock.unlock() }
         return generation == buildGeneration
+    }
+
+    /// Tracks the dual-store builds that may still be writing a storage dir.
+    /// Such a build blocks in an FFI call that cannot be cancelled, so it can
+    /// outlive the buildNode() call that started it. Deleting the dir, or
+    /// building over it again, has to be coordinated with the build itself.
+    private final class StorageDirWorkers {
+        private final class Entry {
+            var active = 0
+            var deleteWhenDone = false
+            // A group, not a semaphore: it wakes every waiter
+            let done = DispatchGroup()
+        }
+
+        private let lock = NSLock()
+        private var entries: [String: Entry] = [:]
+
+        func begin(_ path: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            let entry = entries[path] ?? Entry()
+            if entry.active == 0 { entry.done.enter() }
+            entry.active += 1
+            entries[path] = entry
+        }
+
+        /// Call once the worker is done with the dir, including its own
+        /// cleanup. A requested deletion runs before the dir is reported
+        /// free, so a new build waiting for the dir cannot lose files to it.
+        func end(_ path: String) {
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[path] else { return }
+            entry.active -= 1
+            if entry.active > 0 { return }
+            if entry.deleteWhenDone {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+            entries[path] = nil
+            entry.done.leave()
+        }
+
+        /// Returns whether the dir was free within timeout.
+        func wait(_ path: String, timeout: TimeInterval) -> Bool {
+            lock.lock()
+            let entry = entries[path]
+            lock.unlock()
+            guard let entry = entry else { return true }
+            return entry.done.wait(timeout: .now() + timeout) == .success
+        }
+
+        /// Like wait(), but when the dir is still in use after timeout, the
+        /// last worker deletes it when it ends.
+        func waitOrDeleteWhenDone(_ path: String, timeout: TimeInterval) -> Bool {
+            if wait(path, timeout: timeout) { return true }
+            lock.lock()
+            defer { lock.unlock() }
+            guard let entry = entries[path] else { return true }
+            entry.deleteWhenDone = true
+            return false
+        }
     }
 
     /// Publishes a built node and consumes the builder, unless stop() or a
@@ -438,6 +498,8 @@ class LdkNodeModule: RCTEventEmitter {
             }
         }
 
+        let storageDirPath = self.storedStorageDirPath
+
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else {
                 reject("error", "Module deallocated", nil)
@@ -448,13 +510,20 @@ class LdkNodeModule: RCTEventEmitter {
             // after its timeout was rejected. It stops its node and removes
             // the storage dir when it finishes — starting another build over
             // the same path before then would race that cleanup.
-            if let pendingDone = self.pendingBuildDoneSemaphore {
+            if !Self.storageDirWorkers.wait(storageDirPath, timeout: 0) {
                 NSLog("LdkNodeModule: buildNode: waiting up to 10s for a previous dual-store build to finish")
-                if pendingDone.wait(timeout: .now() + 10) == .timedOut {
+                if !Self.storageDirWorkers.wait(storageDirPath, timeout: 10) {
                     reject("build_in_progress", "A previous node build is still waiting on the VSS server. Please wait a moment and try again.", nil)
                     return
                 }
-                self.pendingBuildDoneSemaphore = nil
+            }
+
+            // stop() or a newer build may have run during the wait above. The
+            // dir may since have been deleted, and the stored config may be
+            // the next wallet's
+            guard self.isCurrentBuild(generation) else {
+                self.rejectSupersededBuild(nil, reject: reject)
+                return
             }
 
             do {
@@ -467,7 +536,7 @@ class LdkNodeModule: RCTEventEmitter {
 
                 // Create a Config with anchorChannelsConfig always set
                 let config = Config(
-                    storageDirPath: self.storedStorageDirPath,
+                    storageDirPath: storageDirPath,
                     network: self.storedNetwork,
                     listeningAddresses: self.storedListeningAddresses,
                     announcementAddresses: nil,
@@ -482,7 +551,6 @@ class LdkNodeModule: RCTEventEmitter {
                 // Read before the VSS wait: by the time it returns, a stop and
                 // the next wallet's setup may have replaced the stored values
                 let failHard = self.storedVssFailOnError
-                let storageDirPath = self.storedStorageDirPath
                 var builtNode: Node? = nil
                 var vssError: String? = nil
                 var vssBuildPending = false
@@ -491,7 +559,6 @@ class LdkNodeModule: RCTEventEmitter {
                     NSLog("%@", "LdkNodeModule: Building node with dual store (VSS + local): \(vssUrl)")
 
                     let semaphore = DispatchSemaphore(value: 0)
-                    let doneSemaphore = DispatchSemaphore(value: 0)
                     var buildResult: Node?
                     var buildError: Error?
                     // Whoever claims the result first owns it: the build closure
@@ -540,9 +607,10 @@ class LdkNodeModule: RCTEventEmitter {
                                 try? FileManager.default.removeItem(atPath: storageDirPath)
                             }
                         }
-                        doneSemaphore.signal()
+                        Self.storageDirWorkers.end(storageDirPath)
                     }
 
+                    Self.storageDirWorkers.begin(storageDirPath)
                     DispatchQueue.global(qos: .userInitiated).async(execute: workItem)
                     var completed = semaphore.wait(timeout: .now() + self.storedVssBuildTimeout) != .timedOut
 
@@ -555,7 +623,6 @@ class LdkNodeModule: RCTEventEmitter {
 
                     if !completed {
                         vssBuildPending = true
-                        self.pendingBuildDoneSemaphore = doneSemaphore
                         let elapsedMs = Int((CFAbsoluteTimeGetCurrent() - dualStoreStart) * 1000)
                         vssError = "VSS server at \(vssUrl) did not respond within \(Int(self.storedVssBuildTimeout))s"
                         NSLog("%@", "LdkNodeModule: [timing] Dual store timed out at \(elapsedMs)ms — \(vssError!)")
@@ -613,6 +680,21 @@ class LdkNodeModule: RCTEventEmitter {
             } catch {
                 reject("error", self.errorMessage(error), error)
             }
+        }
+    }
+
+    /// Call before deleting a wallet's storage dir. Resolves to true once no
+    /// dual-store build is using the dir. If one still is after timeoutMs,
+    /// resolves to false, and that build deletes the dir when its FFI call
+    /// returns.
+    @objc(prepareStorageDirDeletion:timeoutMs:resolver:rejecter:)
+    func prepareStorageDirDeletion(_ path: String, timeoutMs: NSNumber, resolver resolve: @escaping RCTPromiseResolveBlock, rejecter reject: @escaping RCTPromiseRejectBlock) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let free = Self.storageDirWorkers.waitOrDeleteWhenDone(path, timeout: timeoutMs.doubleValue / 1000)
+            if !free {
+                NSLog("LdkNodeModule: prepareStorageDirDeletion: a dual-store build is still using the storage dir and will delete it when it finishes")
+            }
+            resolve(free)
         }
     }
 

@@ -35,7 +35,8 @@ jest.mock('../ldknode/LdkNodeInjection', () => ({
         node: {
             start: async () => undefined,
             syncWallets: async () => undefined,
-            status: async () => ({ latestRgsSnapshotTimestamp: 1 })
+            status: async () => ({ latestRgsSnapshotTimestamp: 1 }),
+            prepareStorageDirDeletion: async () => true
         }
     }
 }));

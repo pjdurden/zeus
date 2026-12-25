@@ -474,6 +474,10 @@ export interface ILdkNodeModule {
         mnemonic: string,
         passphrase?: string | null
     ): Promise<{ vssError?: string } | null>;
+    prepareStorageDirDeletion(
+        path: string,
+        timeoutMs: number
+    ): Promise<boolean>;
 
     // Node Lifecycle Methods
     start(): Promise<void>;

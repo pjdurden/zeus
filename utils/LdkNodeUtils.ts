@@ -80,6 +80,21 @@ const waitForNodeCleanup = async (nodeDir: string): Promise<void> => {
     await pending;
 };
 
+const settledWithin = async (
+    promise: Promise<unknown>,
+    timeoutMs: number
+): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+    });
+    try {
+        await Promise.race([promise, timeout]);
+    } finally {
+        clearTimeout(timer);
+    }
+};
+
 /**
  * Ties a build to the lifecycle generation of the transition running it:
  * once a newer transition is requested, the build is abandoned with a
@@ -828,11 +843,38 @@ export async function stopLdkNode(): Promise<void> {
     }
 }
 
-async function deleteLdkNodeWalletFiles(nodeDir: string): Promise<void> {
+// How long deleting a wallet dir may wait for builds still using it. Clear
+// Data and the duress wipe delete wallet dirs before seeds and keychain
+// entries, so a build stuck on VSS must not hold them up.
+const DELETE_WAIT_MS = 5000;
+
+/**
+ * Removes a wallet's files. buildNode can settle while its native dual-store
+ * build is still blocked on VSS and writing the dir, so this first waits up
+ * to `waitMs` for that build. If it is still running by then, the files are
+ * removed anyway, because the restart after a wipe may kill the process
+ * before the build ends, and the native build deletes the dir again when it
+ * ends, which covers whatever it wrote in the meantime.
+ */
+async function deleteLdkNodeWalletFiles(
+    nodeDir: string,
+    waitMs: number = DELETE_WAIT_MS
+): Promise<void> {
     const storagePath = getLdkNodeStoragePath(nodeDir);
-    const exists = await RNFS.exists(storagePath);
-    if (exists) {
-        await RNFS.unlink(storagePath);
+    const dirIsFree = await LdkNode.node.prepareStorageDirDeletion(
+        storagePath,
+        waitMs
+    );
+    try {
+        if (await RNFS.exists(storagePath)) {
+            await RNFS.unlink(storagePath);
+        }
+    } catch (e) {
+        if (dirIsFree) throw e;
+        console.warn(
+            'LDK Node: wallet dir still in use, native will delete it:',
+            e
+        );
     }
     await removeLdkNodeRestoreMarker(nodeDir);
 }
@@ -844,15 +886,19 @@ async function deleteLdkNodeWalletFiles(nodeDir: string): Promise<void> {
 export async function deleteLdkNodeWallet(nodeDir: string): Promise<void> {
     await ldkNodeLifecycle.delete(nodeDir, async () => {
         // A superseded start or create may have left a buildNode call or
-        // deferred cleanup in flight for this directory. Wait for both to
-        // settle before unlinking so this does not delete under an active JS
-        // build call or race a pending cleanup. If a native dual-store build
-        // times out while its FFI worker is still blocked on VSS, buildNode
-        // settles early; coordinating past that requires native worker
-        // completion tracking (follow-up).
-        await waitForNodeBuild(nodeDir);
-        await waitForNodeCleanup(nodeDir);
-        await deleteLdkNodeWalletFiles(nodeDir);
+        // deferred cleanup in flight for this directory. Give both a chance
+        // to settle so this does not race them, but share one deadline with
+        // the wait for the native build: a restore can wait on VSS for
+        // minutes.
+        const deadline = Date.now() + DELETE_WAIT_MS;
+        await settledWithin(
+            waitForNodeBuild(nodeDir).then(() => waitForNodeCleanup(nodeDir)),
+            DELETE_WAIT_MS
+        );
+        await deleteLdkNodeWalletFiles(
+            nodeDir,
+            Math.max(0, deadline - Date.now())
+        );
     });
 }
 

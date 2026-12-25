@@ -6,6 +6,7 @@ const mockStop = jest.fn();
 const mockSyncWallets = jest.fn();
 const mockStatus = jest.fn();
 const mockInitializeNode = jest.fn();
+const mockPrepareStorageDirDeletion = jest.fn();
 const mockMnemonicToSeed = jest.fn();
 
 jest.mock('react-native', () => ({
@@ -26,7 +27,9 @@ jest.mock('../ldknode/LdkNodeInjection', () => ({
             start: (...args: any[]) => mockStart(...args),
             stop: (...args: any[]) => mockStop(...args),
             syncWallets: (...args: any[]) => mockSyncWallets(...args),
-            status: (...args: any[]) => mockStatus(...args)
+            status: (...args: any[]) => mockStatus(...args),
+            prepareStorageDirDeletion: (...args: any[]) =>
+                mockPrepareStorageDirDeletion(...args)
         },
         utils: {
             initializeNode: (...args: any[]) => mockInitializeNode(...args)
@@ -64,6 +67,7 @@ describe('LdkNodeUtils', () => {
     beforeEach(() => {
         jest.clearAllMocks();
         ldkNodeLifecycle.resetForTests();
+        mockPrepareStorageDirDeletion.mockResolvedValue(true);
         (Platform as any).OS = 'ios';
     });
 
@@ -831,6 +835,147 @@ describe('LdkNodeUtils', () => {
             await deletion;
             expect(maxConcurrentUnlinks).toBe(1);
             expect(mockUnlink).toHaveBeenCalledTimes(1);
+        });
+
+        // buildNode can settle while its native dual-store build is still
+        // blocked on VSS and writing the wallet dir
+        describe('deleting a wallet dir a native build may still use', () => {
+            const dirPath = '/mock/documents/ldk-node/wallet-a';
+            let worker: ReturnType<typeof deferred>;
+            let build: ReturnType<typeof deferred>;
+
+            const vssTimeout = () =>
+                Object.assign(new Error('VSS server timed out'), {
+                    code: 'vss_error'
+                });
+
+            beforeEach(() => {
+                jest.useFakeTimers();
+                worker = deferred();
+                build = deferred();
+                mockInitializeNode.mockImplementation(
+                    initializeWith(build.promise, events, 'a')
+                );
+                // Follows the contract of the native modules, pinned in
+                // ldknode/LdkNodeModule.buildGeneration.test.ts
+                mockPrepareStorageDirDeletion.mockImplementation(
+                    (path: string, timeoutMs: number) =>
+                        Promise.race([
+                            worker.promise.then(() => true),
+                            new Promise((resolve) =>
+                                setTimeout(() => {
+                                    events.push(`native-delete ${path}`);
+                                    resolve(false);
+                                }, timeoutMs)
+                            )
+                        ])
+                );
+            });
+
+            afterEach(() => {
+                jest.useRealTimers();
+            });
+
+            it('waits for the native build when the delete is queued before buildNode rejects', async () => {
+                const start = codeOf(startWallet('wallet-a'));
+                await flush();
+                await stopLdkNode();
+                const deletion = deleteLdkNodeWallet('wallet-a');
+                await flush();
+
+                build.reject(vssTimeout());
+                await flush();
+                expect(mockUnlink).not.toHaveBeenCalled();
+
+                worker.resolve(undefined);
+                await deletion;
+                expect(mockUnlink).toHaveBeenCalledWith(dirPath);
+                expect(await start).toBe('build_cancelled');
+            });
+
+            it('waits for the native build when the delete is requested after buildNode rejected', async () => {
+                const start = codeOf(startWallet('wallet-a'));
+                await flush();
+                build.reject(vssTimeout());
+                expect(await start).toBe('vss_error');
+
+                const deletion = deleteLdkNodeWallet('wallet-a');
+                await flush();
+                expect(mockUnlink).not.toHaveBeenCalled();
+
+                worker.resolve(undefined);
+                await deletion;
+                expect(mockUnlink).toHaveBeenCalledWith(dirPath);
+            });
+
+            it('waits for the native build when buildNode resolved with the local fallback', async () => {
+                build.resolve({ vssError: 'VSS server timed out' });
+                await startWallet('wallet-a');
+                await stopLdkNode();
+
+                const deletion = deleteLdkNodeWallet('wallet-a');
+                await flush();
+                expect(mockUnlink).not.toHaveBeenCalled();
+
+                worker.resolve(undefined);
+                await deletion;
+                expect(mockUnlink).toHaveBeenCalledWith(dirPath);
+            });
+
+            it('stops waiting for a hung native build after 5 s and leaves it a deletion to run', async () => {
+                const start = codeOf(startWallet('wallet-a'));
+                await flush();
+                build.reject(vssTimeout());
+                expect(await start).toBe('vss_error');
+
+                const deletion = deleteLdkNodeWallet('wallet-a');
+                await flush();
+                jest.advanceTimersByTime(4999);
+                await flush();
+                expect(mockUnlink).not.toHaveBeenCalled();
+
+                jest.advanceTimersByTime(1);
+                await deletion;
+                expect(events.slice(-2)).toEqual([
+                    `native-delete ${dirPath}`,
+                    `unlink ${dirPath}`
+                ]);
+            });
+
+            it('shares the 5 s between a buildNode that never settles and its native build', async () => {
+                codeOf(startWallet('wallet-a'));
+                await flush();
+                await stopLdkNode();
+
+                const deletion = deleteLdkNodeWallet('wallet-a');
+                await flush();
+                jest.advanceTimersByTime(5000);
+                await flush();
+                expect(mockPrepareStorageDirDeletion).toHaveBeenCalledWith(
+                    dirPath,
+                    0
+                );
+                jest.advanceTimersByTime(0);
+                await deletion;
+                expect(mockUnlink).toHaveBeenCalledWith(dirPath);
+
+                build.reject(vssTimeout());
+                await flush();
+            });
+
+            it('leaves a failed unlink to the native build only while that build is running', async () => {
+                mockUnlink.mockRejectedValue(new Error('unlink failed'));
+
+                const deletion = deleteLdkNodeWallet('wallet-a');
+                await flush();
+                jest.advanceTimersByTime(5000);
+                await expect(deletion).resolves.toBeUndefined();
+
+                worker.resolve(undefined);
+                await expect(deleteLdkNodeWallet('wallet-a')).rejects.toThrow(
+                    'unlink failed'
+                );
+            });
         });
 
         it('skips a wallet creation superseded before it ran', async () => {
