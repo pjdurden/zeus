@@ -6038,6 +6038,12 @@ export default class CashuStore {
             this.paymentStartTime = Date.now();
         }
 
+        // The wallet this payment started in. A melt can outlive a wallet
+        // switch, and then the history and state loaded for the next wallet
+        // are not this payment's to write to
+        const paySession = this.walletSession;
+        const payNodeDir = this.getNodeDir();
+
         let paymentHash: string | undefined;
         // The quote being melted, kept from reconcile until its outcome is
         // recorded
@@ -6218,6 +6224,20 @@ export default class CashuStore {
             const meltSession = this.walletSession;
             const meltNodeDir = this.getNodeDir();
             const melting = this.trackAndMelt(pendingMelt, true);
+            // Once another wallet is loaded, this payment is reported in
+            // flight and nothing is written: the melt stays tracked in the
+            // wallet it was made in, and reconcilePendingMelts records its
+            // outcome there
+            const throwIfWalletSwitched = () => {
+                if (!this.walletChangedSince(paySession, payNodeDir)) return;
+                this.setInFlightPayment(
+                    this.inFlightPaymentFor(pendingMelt, payReq),
+                    isDonationPayment
+                );
+                throw new Error(
+                    localeString('stores.CashuStore.paymentInFlight')
+                );
+            };
             try {
                 meltResult = await this.meltInTime(melting);
             } catch (meltError) {
@@ -6253,6 +6273,7 @@ export default class CashuStore {
                         localeString('stores.CashuStore.paymentInFlight')
                     );
                 }
+                throwIfWalletSwitched();
                 // CDK waits while the mint reports the melt Pending, and
                 // when it stops waiting (connection lost, mint unreachable)
                 // it throws while its saga still holds the quote and the
@@ -6305,6 +6326,8 @@ export default class CashuStore {
                     throw meltError;
                 }
             }
+
+            throwIfWalletSwitched();
 
             // Only a Paid melt means the mint settled the invoice. Anything
             // else is surfaced as an error rather than recorded as a payment,
@@ -6362,7 +6385,11 @@ export default class CashuStore {
             // no outgoing record, so a kill between the two writes in the
             // other order would lose the payment. In this order reconcile
             // finds the stored entry by quote and settles it in place.
-            await this.untrackPendingMelt(meltQuote.quote);
+            // A switch during the write leaves it tracked in the wallet it
+            // was made in, and reconcile settles it there.
+            if (!this.walletChangedSince(paySession, payNodeDir)) {
+                await this.untrackPendingMelt(meltQuote.quote);
+            }
 
             // CDK handles balance updates internally
             await this.syncCDKBalances(true); // Include transactions for activity
@@ -6440,6 +6467,9 @@ export default class CashuStore {
         abandonedMelts: Array<Promise<void>>;
         onProgress?: MultimintProgressCallback;
     }): Promise<CashuPayment | undefined> => {
+        // The wallet this payment started in, see payLnInvoiceFromEcash
+        const paySession = this.walletSession;
+        const payNodeDir = this.getNodeDir();
         const paymentRequest = plan.paymentRequest;
         const payReq = plan.payReq;
         const emptyMints: MintProgressInfo[] = [];
@@ -6518,6 +6548,13 @@ export default class CashuStore {
                     // still pay it. Record it as in flight and leave it
                     // tracked, so reconcilePendingMelts settles it either way.
                     const reportInFlight = async (melt: PendingMelt) => {
+                        // Another wallet is loaded: the melt stays tracked in
+                        // the wallet it was made in, and nothing is recorded
+                        // or checked against this wallet's state
+                        const switched = this.walletChangedSince(
+                            paySession,
+                            payNodeDir
+                        );
                         const recorded = (this.payments || []).find(
                             (payment) =>
                                 payment.meltResponse?.quote?.quote ===
@@ -6553,6 +6590,7 @@ export default class CashuStore {
                         // Untracked with no settled entry: reconcile found
                         // the mint did not pay it
                         if (
+                            !switched &&
                             !this.pendingMelts.some(
                                 (pending) => pending.quote === melt.quote
                             )
@@ -6566,7 +6604,7 @@ export default class CashuStore {
                         // A failed write must not turn the part into a
                         // failure to retry: the melt is tracked and may
                         // still settle
-                        if (!recorded) {
+                        if (!recorded && !switched) {
                             try {
                                 await this.recordInFlightPayment(melt, payReq);
                             } catch (recordError) {
@@ -6730,6 +6768,11 @@ export default class CashuStore {
                                 );
                                 return await reportInFlight(pendingMelt);
                             }
+                            if (
+                                this.walletChangedSince(paySession, payNodeDir)
+                            ) {
+                                return await reportInFlight(pendingMelt);
+                            }
                             // As in the single-mint path: CDK throws when it
                             // stops waiting on a Pending melt, while its saga
                             // may still hold the quote and the proofs. Ask
@@ -6767,6 +6810,10 @@ export default class CashuStore {
                                 amount: partialAmount,
                                 preimage: checked.payment_preimage
                             };
+                        }
+
+                        if (this.walletChangedSince(paySession, payNodeDir)) {
+                            return await reportInFlight(pendingMelt);
                         }
 
                         // Only the melt result counts: the quote's state is
@@ -6889,6 +6936,30 @@ export default class CashuStore {
             }));
         const inFlightPart = failedMints.find((f) => f.inFlight);
 
+        // Another wallet is loaded. Nothing of these parts goes into its
+        // history or state: the paid parts stay tracked in the wallet they
+        // were paid from, and reconcilePendingMelts records them there
+        const reportWalletSwitched = () => {
+            if (!isDonationPayment) {
+                runInAction(() => {
+                    this.paymentError = true;
+                    this.paymentErrorMsg = localeString(
+                        'stores.CashuStore.paymentInFlight'
+                    );
+                });
+            }
+            onProgress?.({
+                step: MultinutPaymentStep.FAILED,
+                mints: [...mintProgressInfo],
+                totalSelectedBalance,
+                isProcessing: false
+            });
+        };
+        if (this.walletChangedSince(paySession, payNodeDir)) {
+            reportWalletSwitched();
+            return;
+        }
+
         // The parts wrote the tracked melts and in-flight entries while the
         // others ran, and those writes can land out of order. Now that all
         // of them are done, store the final state of anything in flight.
@@ -6932,6 +7003,12 @@ export default class CashuStore {
             return;
         }
 
+        // The in-flight write above awaits, and a switch can come during it
+        if (this.walletChangedSince(paySession, payNodeDir)) {
+            reportWalletSwitched();
+            return;
+        }
+
         // A paid part stays tracked until every part is done, so a reconcile
         // pass in the meantime may have recorded it already. Keep one entry
         // per quote: the one from the melt result, which has the fee.
@@ -6961,7 +7038,12 @@ export default class CashuStore {
             // still in flight stay tracked.
             for (const payment of segmentPayments) {
                 const paidQuote = payment.meltResponse?.quote?.quote;
-                if (paidQuote) await this.untrackPendingMelt(paidQuote);
+                if (
+                    paidQuote &&
+                    !this.walletChangedSince(paySession, payNodeDir)
+                ) {
+                    await this.untrackPendingMelt(paidQuote);
+                }
             }
         } catch (writeError) {
             console.error(
